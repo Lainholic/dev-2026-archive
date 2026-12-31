@@ -3,7 +3,14 @@ import rawArchive from '../../src/data/archive2026.json';
 import type { ArchiveData } from '../../src/types';
 
 interface Env {
+  GCP_SA_JSON?: string;
   GEMINI_API_KEY?: string;
+}
+
+interface ServiceAccount {
+  client_email: string;
+  private_key: string;
+  project_id: string;
 }
 
 interface ArchiveRequestBody {
@@ -64,13 +71,129 @@ function jsonResponse(data: unknown, status = 200) {
   });
 }
 
+function base64UrlEncode(input: Uint8Array | string): string {
+  const bytes = typeof input === 'string' ? new TextEncoder().encode(input) : input;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function pemToArrayBuffer(pem: string): ArrayBuffer {
+  const clean = pem
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith('-----'))
+    .join('')
+    .replace(/\s+/g, '');
+  const binary = atob(clean);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+async function getVertexAccessToken(sa: ServiceAccount): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claim = base64UrlEncode(
+    JSON.stringify({
+      iss: sa.client_email,
+      scope: 'https://www.googleapis.com/auth/cloud-platform',
+      aud: 'https://oauth2.googleapis.com/token',
+      iat: now,
+      exp: now + 3600
+    })
+  );
+  const signingInput = `${header}.${claim}`;
+
+  const cryptoKey = await crypto.subtle.importKey(
+    'pkcs8',
+    pemToArrayBuffer(sa.private_key),
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+
+  const signature = await crypto.subtle.sign(
+    'RSASSA-PKCS1-v1_5',
+    cryptoKey,
+    new TextEncoder().encode(signingInput)
+  );
+
+  const jwt = `${signingInput}.${base64UrlEncode(new Uint8Array(signature))}`;
+
+  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&assertion=${encodeURIComponent(jwt)}`
+  });
+
+  if (!tokenRes.ok) {
+    throw new Error('OAuth token exchange failed');
+  }
+  const tokenJson = (await tokenRes.json()) as { access_token?: string };
+  if (!tokenJson.access_token) {
+    throw new Error('Missing access_token');
+  }
+  return tokenJson.access_token;
+}
+
+async function callVertexGemini(sa: ServiceAccount, prompt: string): Promise<string> {
+  const accessToken = await getVertexAccessToken(sa);
+  const url = `https://aiplatform.googleapis.com/v1/projects/${encodeURIComponent(
+    sa.project_id
+  )}/locations/global/publishers/google/models/${MODEL_ID}:generateContent`;
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generationConfig: {
+        temperature: 0.3,
+        maxOutputTokens: 2048,
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingBudget: 0 }
+      }
+    })
+  });
+
+  if (!res.ok) {
+    throw new Error(`Vertex HTTP ${res.status}`);
+  }
+
+  const json = (await res.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+
+  return (json.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '').trim();
+}
+
+async function callDeveloperGemini(apiKey: string, prompt: string): Promise<string> {
+  const client = new GoogleGenAI({ apiKey });
+  const interaction = await client.interactions.create({
+    model: MODEL_ID,
+    system_instruction: SYSTEM_INSTRUCTION,
+    input: prompt,
+    store: false
+  });
+  return (interaction.output_text || '').trim();
+}
+
 export const onRequestPost = async (context: { request: Request; env: Env }) => {
   try {
-    const apiKey = context.env.GEMINI_API_KEY?.trim();
-    if (!apiKey) {
+    const hasVertex = Boolean(context.env.GCP_SA_JSON?.trim());
+    const hasDevKey = Boolean(context.env.GEMINI_API_KEY?.trim());
+    if (!hasVertex && !hasDevKey) {
       return jsonResponse(
         {
-          error: 'Server Gemini API key is not configured.',
+          error: 'Server Gemini credentials are not configured.',
           code: 'NO_SERVER_KEY'
         },
         503
@@ -110,15 +233,14 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
       prompt = `ARCHIVE CONTEXT:\n${SERVER_ARCHIVE_SUMMARY}\n\nSELECTED PROJECT IDS TO SYNTHESIZE:\n${safeIds.join(', ')}`;
     }
 
-    const client = new GoogleGenAI({ apiKey });
-    const interaction = await client.interactions.create({
-      model: MODEL_ID,
-      system_instruction: SYSTEM_INSTRUCTION,
-      input: prompt,
-      store: false
-    });
+    let rawText = '';
+    if (hasVertex && context.env.GCP_SA_JSON) {
+      const sa = JSON.parse(context.env.GCP_SA_JSON) as ServiceAccount;
+      rawText = await callVertexGemini(sa, prompt);
+    } else if (hasDevKey && context.env.GEMINI_API_KEY) {
+      rawText = await callDeveloperGemini(context.env.GEMINI_API_KEY.trim(), prompt);
+    }
 
-    const rawText = (interaction.output_text || '').trim();
     const cleaned = rawText
       .replace(/^```json\s*/i, '')
       .replace(/^```\s*/i, '')
